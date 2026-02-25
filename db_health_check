@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  db_health_check.sh — Diagnóstico Rápido: Linux + PostgreSQL
+#  Autor: SRE Automation | Modo: SOMENTE LEITURA
+#  Compatibilidade: Bash puro, qualquer distro Linux
+# =============================================================================
+# SEGURANÇA: Este script não altera configurações, não reinicia serviços
+#            e não executa nenhum comando com efeito colateral no sistema.
+# =============================================================================
+
+set -euo pipefail
+
+# ─────────────────────────────────────────────
+# ARGUMENTOS CLI
+# ─────────────────────────────────────────────
+DAYS=1  # padrão: somente hoje
+
+usage() {
+    echo "Uso: $0 [-d N]"
+    echo ""
+    echo "  -d N    Número de dias de log a analisar (padrão: 1 = somente hoje)"
+    echo "  -h      Exibe esta ajuda"
+    echo ""
+    echo "Exemplos:"
+    echo "  sudo $0          # Analisa apenas o log de hoje"
+    echo "  sudo $0 -d 3     # Analisa logs dos últimos 3 dias"
+    echo "  sudo $0 -d 7     # Analisa logs dos últimos 7 dias"
+    exit 0
+}
+
+while getopts ":d:h" opt; do
+    case ${opt} in
+        d)
+            if ! [[ "${OPTARG}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Erro: -d requer um número inteiro positivo (ex: -d 3)" >&2
+                exit 1
+            fi
+            DAYS="${OPTARG}"
+            ;;
+        h) usage ;;
+        :) echo "Erro: -${OPTARG} requer um argumento." >&2; exit 1 ;;
+        \?) echo "Erro: opção inválida -${OPTARG}" >&2; exit 1 ;;
+    esac
+done
+
+# Diretório de logs de replicação
+REPL_LOG_DIR="/var/dba/logs"
+# Padrão de nome: postgresql-YYYY-MM-DD.log
+REPL_LOG_PATTERN="postgresql-%s.log"
+
+# ─────────────────────────────────────────────
+# CORES ANSI
+# ─────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+# ─────────────────────────────────────────────
+# HELPERS DE FORMATAÇÃO
+# ─────────────────────────────────────────────
+DIVIDER="============================================================"
+THIN_DIV="------------------------------------------------------------"
+
+header() {
+    echo ""
+    echo -e "${BOLD}${CYAN}${DIVIDER}${RESET}"
+    echo -e "${BOLD}${CYAN}  $1${RESET}"
+    echo -e "${BOLD}${CYAN}${DIVIDER}${RESET}"
+}
+
+subheader() {
+    echo -e "${BOLD}  ${THIN_DIV}${RESET}"
+    echo -e "${BOLD}  $1${RESET}"
+    echo -e "${BOLD}  ${THIN_DIV}${RESET}"
+}
+
+ok()   { echo -e "  ${GREEN}[OK]${RESET}  $1"; }
+warn() { echo -e "  ${YELLOW}[AVISO]${RESET}  $1"; }
+fail() { echo -e "  ${RED}[ERRO]${RESET}  $1"; }
+info() { echo -e "  ${CYAN}[INFO]${RESET}  $1"; }
+
+# ─────────────────────────────────────────────
+# CABEÇALHO PRINCIPAL
+# ─────────────────────────────────────────────
+clear
+echo ""
+echo -e "${BOLD}${CYAN}${DIVIDER}${RESET}"
+echo -e "${BOLD}${CYAN}       DB HEALTH CHECK — PostgreSQL Diagnostics${RESET}"
+echo -e "${BOLD}${CYAN}       $(date '+%Y-%m-%d %H:%M:%S %Z')${RESET}"
+echo -e "${BOLD}${CYAN}       Host: $(hostname -f 2>/dev/null || hostname)${RESET}"
+echo -e "${BOLD}${CYAN}${DIVIDER}${RESET}"
+echo -e "  ${RED}MODO: SOMENTE LEITURA — Nenhuma alteração será feita.${RESET}"
+echo -e "  ${YELLOW}Período de análise de logs: ${DAYS} dia(s)${RESET}"
+echo ""
+
+# =============================================================================
+# SEÇÃO 1: SAÚDE DO SISTEMA OPERACIONAL
+# =============================================================================
+header "1/4  SAÚDE DO SISTEMA OPERACIONAL"
+
+# --- Uptime e Load Average ---
+subheader "Uptime & Load Average"
+UPTIME_STR=$(uptime -p 2>/dev/null || uptime)
+info "Uptime     : ${UPTIME_STR}"
+
+# Load Average bruto (1m / 5m / 15m)
+read -r LOAD1 LOAD5 LOAD15 _ < /proc/loadavg
+CPU_COUNT=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
+info "CPU Cores  : ${CPU_COUNT}"
+info "Load Avg   : ${LOAD1} (1m)  ${LOAD5} (5m)  ${LOAD15} (15m)"
+
+# Avalia carga vs número de cores
+LOAD1_INT=${LOAD1%.*}
+if [ "${LOAD1_INT}" -ge "${CPU_COUNT}" ]; then
+    warn "Load de 1 min (${LOAD1}) >= núcleos (${CPU_COUNT}) — servidor sob pressão!"
+else
+    ok "Load de 1 min (${LOAD1}) dentro do normal para ${CPU_COUNT} core(s)."
+fi
+
+# --- Memória ---
+subheader "Uso de Memória"
+if [ -f /proc/meminfo ]; then
+    MEM_TOTAL_KB=$(grep MemTotal  /proc/meminfo | awk '{print $2}')
+    MEM_FREE_KB=$(grep MemFree   /proc/meminfo | awk '{print $2}')
+    MEM_AVAIL_KB=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
+    MEM_BUFFERS_KB=$(grep Buffers  /proc/meminfo | awk '{print $2}')
+    MEM_CACHED_KB=$(grep "^Cached:" /proc/meminfo | awk '{print $2}')
+
+    MEM_TOTAL_MB=$(( MEM_TOTAL_KB / 1024 ))
+    MEM_AVAIL_MB=$(( MEM_AVAIL_KB / 1024 ))
+    MEM_USED_MB=$(( MEM_TOTAL_MB - MEM_AVAIL_MB ))
+    MEM_BUFCACH_MB=$(( (MEM_BUFFERS_KB + MEM_CACHED_KB) / 1024 ))
+
+    MEM_PCT=$(( MEM_USED_MB * 100 / MEM_TOTAL_MB ))
+
+    info "Total      : ${MEM_TOTAL_MB} MB"
+    info "Usado      : ${MEM_USED_MB} MB  (${MEM_PCT}%)"
+    info "Disponível : ${MEM_AVAIL_MB} MB"
+    info "Buf/Cache  : ${MEM_BUFCACH_MB} MB"
+
+    if [ "${MEM_PCT}" -ge 90 ]; then
+        fail "Memória crítica: ${MEM_PCT}% em uso!"
+    elif [ "${MEM_PCT}" -ge 75 ]; then
+        warn "Memória alta: ${MEM_PCT}% em uso."
+    else
+        ok "Memória em nível saudável: ${MEM_PCT}% em uso."
+    fi
+else
+    warn "/proc/meminfo não encontrado — pulando análise de memória."
+fi
+
+# --- Disco ---
+subheader "Uso de Disco (partições > 80%)"
+DISK_ALERT=0
+while IFS= read -r line; do
+    # Extrai o percentual da linha (campo com %)
+    PCT=$(echo "$line" | awk '{print $5}' | tr -d '%')
+    MOUNT=$(echo "$line" | awk '{print $6}')
+    if [ -n "${PCT}" ] && [ "${PCT}" -ge 80 ] 2>/dev/null; then
+        fail "Partição ${MOUNT} com ${PCT}% de uso! ${line}"
+        DISK_ALERT=1
+    fi
+done < <(df -h --output=source,size,used,avail,pcent,target 2>/dev/null | tail -n +2 | grep -v tmpfs | grep -v udev)
+
+if [ "${DISK_ALERT}" -eq 0 ]; then
+    ok "Nenhuma partição acima de 80% de uso."
+fi
+
+# Exibe todas as partições relevantes para referência
+echo ""
+info "Resumo de partições (relevantes):"
+df -h --output=source,size,used,avail,pcent,target 2>/dev/null \
+    | grep -v tmpfs | grep -v udev \
+    | awk 'NR==1{printf "    %-30s %6s %6s %6s %5s  %s\n",$1,$2,$3,$4,$5,$6; next}
+           {printf "    %-30s %6s %6s %6s %5s  %s\n",$1,$2,$3,$4,$5,$6}'
+
+# =============================================================================
+# SEÇÃO 2: VERIFICAÇÃO DO PROCESSO POSTGRESQL
+# =============================================================================
+header "2/4  VERIFICAÇÃO DO PROCESSO POSTGRESQL"
+
+subheader "Processo em execução"
+PG_PID=""
+if pgrep -x "postgres" > /dev/null 2>&1; then
+    PG_PID=$(pgrep -x "postgres" | head -1)
+    ok "Processo 'postgres' encontrado (PID principal: ${PG_PID})."
+elif pgrep -x "postmaster" > /dev/null 2>&1; then
+    PG_PID=$(pgrep -x "postmaster" | head -1)
+    ok "Processo 'postmaster' encontrado (PID: ${PG_PID})."
+else
+    fail "Nenhum processo 'postgres' ou 'postmaster' encontrado!"
+    fail "O PostgreSQL pode estar parado ou com outro nome de processo."
+fi
+
+# Conta workers
+PG_WORKERS=$(pgrep -c "postgres" 2>/dev/null || echo "0")
+info "Processos postgres ativos: ${PG_WORKERS}"
+
+# =============================================================================
+# SEÇÃO 3: VERIFICAÇÃO DE REDE — PORTA 5432
+# =============================================================================
+header "3/4  VERIFICAÇÃO DE REDE — PORTA 5432"
+
+subheader "Listening na porta 5432"
+LISTENING=0
+
+if command -v ss &>/dev/null; then
+    SS_OUT=$(ss -tlnp 2>/dev/null | grep ':5432' || true)
+    if [ -n "${SS_OUT}" ]; then
+        ok "PostgreSQL está ouvindo na porta 5432 (via ss)."
+        echo ""
+        echo "${SS_OUT}" | while IFS= read -r l; do info "${l}"; done
+        LISTENING=1
+    fi
+elif command -v netstat &>/dev/null; then
+    NS_OUT=$(netstat -tlnp 2>/dev/null | grep ':5432' || true)
+    if [ -n "${NS_OUT}" ]; then
+        ok "PostgreSQL está ouvindo na porta 5432 (via netstat)."
+        echo "${NS_OUT}" | while IFS= read -r l; do info "${l}"; done
+        LISTENING=1
+    fi
+fi
+
+if [ "${LISTENING}" -eq 0 ]; then
+    fail "Nenhum processo escutando na porta 5432!"
+    warn "Verifique se o PostgreSQL está rodando e configurado para aceitar conexões."
+fi
+
+subheader "Conexões TCP Estabelecidas na Porta 5432"
+CONN_COUNT=0
+if command -v ss &>/dev/null; then
+    CONN_COUNT=$(ss -tnp 2>/dev/null | grep -c ':5432' || true)
+    CONN_DETAILS=$(ss -tnp 2>/dev/null | grep ':5432' | head -20 || true)
+elif command -v netstat &>/dev/null; then
+    CONN_COUNT=$(netstat -tnp 2>/dev/null | grep ':5432' | grep -c ESTABLISHED || true)
+    CONN_DETAILS=$(netstat -tnp 2>/dev/null | grep ':5432' | grep ESTABLISHED | head -20 || true)
+fi
+
+info "Conexões TCP encontradas na porta 5432: ${CONN_COUNT}"
+
+if [ "${CONN_COUNT}" -gt 100 ]; then
+    warn "Alto número de conexões (${CONN_COUNT}). Verifique connection pooling (PgBouncer)."
+elif [ "${CONN_COUNT}" -gt 0 ]; then
+    ok "${CONN_COUNT} conexão(ões) ativa(s)."
+fi
+
+if [ -n "${CONN_DETAILS:-}" ]; then
+    echo ""
+    echo "  Detalhes (primeiras 20):"
+    echo "${CONN_DETAILS}" | while IFS= read -r l; do info "${l}"; done
+fi
+
+# =============================================================================
+# SEÇÃO 4: ANÁLISE DE LOGS DO POSTGRESQL
+# =============================================================================
+header "4/5  ANÁLISE DE LOGS DO POSTGRESQL"
+
+KEYWORDS="FATAL\|ERROR\|PANIC\|could not connect\|no space left on device"
+REPL_KEYWORDS="FATAL\|ERROR\|PANIC\|replication\|wal\|standby\|streaming\|lag\|could not connect\|no space left on device"
+LOG_LINES_FOUND=0
+REPL_LINES_FOUND=0
+LOG_SOURCE=""
+
+subheader "Buscando logs em múltiplos caminhos..."
+
+# Função interna de filtragem e exibição de logs
+# Uso: display_log_hits "fonte" "conteúdo" "keywords" "variavel_flag (LOG_LINES_FOUND|REPL_LINES_FOUND)"
+display_log_hits() {
+    local source="$1"
+    local content="$2"
+    local kw="${3:-${KEYWORDS}}"
+    local hits
+    hits=$(echo "${content}" | grep -i "${kw}" | tail -10 || true)
+    if [ -n "${hits}" ]; then
+        LOG_LINES_FOUND=1
+        LOG_SOURCE="${source}"
+        echo ""
+        warn "Entradas críticas encontradas em: ${source}"
+        echo ""
+        while IFS= read -r logline; do
+            colored=$(echo "${logline}" | sed \
+                -e "s/FATAL/${RED}FATAL${RESET}/g" \
+                -e "s/ERROR/${RED}ERROR${RESET}/g" \
+                -e "s/PANIC/${RED}PANIC${RESET}/g" \
+                -e "s/replication/${YELLOW}replication${RESET}/g" \
+                -e "s/streaming/${YELLOW}streaming${RESET}/g" \
+                -e "s/standby/${YELLOW}standby${RESET}/g" \
+                -e "s/wal/${YELLOW}wal${RESET}/g" \
+                -e "s/lag/${YELLOW}lag${RESET}/g" \
+                -e "s/could not connect/${RED}could not connect${RESET}/g" \
+                -e "s/no space left on device/${RED}no space left on device${RESET}/g")
+            echo -e "  ${colored}"
+        done <<< "${hits}"
+    fi
+}
+
+# --- Caminho 1: /var/log/postgresql/ ---
+PG_LOG_DIR1="/var/log/postgresql"
+if [ -d "${PG_LOG_DIR1}" ]; then
+    info "Verificando ${PG_LOG_DIR1} ..."
+    LATEST_LOG=$(find "${PG_LOG_DIR1}" -name "*.log" -type f 2>/dev/null \
+                 | sort -t_ -k3 -r | head -1)
+    if [ -n "${LATEST_LOG}" ]; then
+        LOG_CONTENT=$(tail -500 "${LATEST_LOG}" 2>/dev/null || true)
+        display_log_hits "${LATEST_LOG}" "${LOG_CONTENT}"
+    else
+        info "Nenhum arquivo .log encontrado em ${PG_LOG_DIR1}."
+    fi
+else
+    info "Diretório ${PG_LOG_DIR1} não encontrado (pode ser outra distro)."
+fi
+
+# --- Caminho 2: /var/lib/pgsql/ (Red Hat / CentOS / Fedora) ---
+PG_LOG_DIR2_BASE="/var/lib/pgsql"
+if [ -d "${PG_LOG_DIR2_BASE}" ]; then
+    info "Verificando ${PG_LOG_DIR2_BASE} ..."
+    LATEST_LOG2=$(find "${PG_LOG_DIR2_BASE}" -name "*.log" -type f 2>/dev/null \
+                  | sort -r | head -1)
+    if [ -n "${LATEST_LOG2}" ]; then
+        LOG_CONTENT2=$(tail -500 "${LATEST_LOG2}" 2>/dev/null || true)
+        display_log_hits "${LATEST_LOG2}" "${LOG_CONTENT2}"
+    else
+        info "Nenhum arquivo .log encontrado em ${PG_LOG_DIR2_BASE}."
+    fi
+else
+    info "Diretório ${PG_LOG_DIR2_BASE} não encontrado."
+fi
+
+# --- Caminho 3: journalctl (systemd) ---
+if command -v journalctl &>/dev/null; then
+    info "Verificando journalctl -u postgresql* (últimas ${DAYS} dia(s))..."
+    SINCE_DATE=$(date -d "${DAYS} days ago" '+%Y-%m-%d %H:%M:%S' 2>/dev/null \
+                 || date -v-${DAYS}d '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+    for UNIT in postgresql postgresql-14 postgresql-15 postgresql-16 postgresql@14-main postgresql@15-main postgresql@16-main; do
+        JOURNAL_OUT=$(journalctl -u "${UNIT}" --since "${SINCE_DATE}" --no-pager -q 2>/dev/null || true)
+        if [ -n "${JOURNAL_OUT}" ]; then
+            display_log_hits "journalctl -u ${UNIT}" "${JOURNAL_OUT}" "${KEYWORDS}"
+            break
+        fi
+    done
+else
+    info "journalctl não disponível neste sistema."
+fi
+
+echo ""
+if [ "${LOG_LINES_FOUND}" -eq 0 ]; then
+    ok "Nenhuma entrada crítica (FATAL/ERROR/PANIC) encontrada nos logs verificados."
+fi
+
+# =============================================================================
+# SEÇÃO 5: LOGS DE REPLICAÇÃO — /var/dba/logs/
+# =============================================================================
+header "5/5  LOGS DE REPLICAÇÃO — ${REPL_LOG_DIR}"
+
+subheader "Analisando arquivos postgresql-YYYY-MM-DD.log (últimos ${DAYS} dia(s))"
+
+if [ ! -d "${REPL_LOG_DIR}" ]; then
+    warn "Diretório ${REPL_LOG_DIR} não encontrado — pulando análise de replicação."
+else
+    REPL_FILES_CHECKED=0
+
+    for i in $(seq 0 $(( DAYS - 1 ))); do
+        # Gera a data no formato YYYY-MM-DD para cada dia do intervalo
+        LOG_DATE=$(date -d "${i} days ago" '+%Y-%m-%d' 2>/dev/null \
+                   || date -v-${i}d '+%Y-%m-%d' 2>/dev/null || true)
+
+        LOG_FILE="${REPL_LOG_DIR}/postgresql-${LOG_DATE}.log"
+
+        if [ -f "${LOG_FILE}" ]; then
+            REPL_FILES_CHECKED=$(( REPL_FILES_CHECKED + 1 ))
+            info "Lendo: ${LOG_FILE}"
+            REPL_CONTENT=$(cat "${LOG_FILE}" 2>/dev/null || true)
+
+            # Filtra keywords de replicação
+            REPL_HITS=$(echo "${REPL_CONTENT}" | grep -i "${REPL_KEYWORDS}" | tail -10 || true)
+            if [ -n "${REPL_HITS}" ]; then
+                REPL_LINES_FOUND=1
+                echo ""
+                warn "Entradas críticas encontradas em: ${LOG_FILE}"
+                echo ""
+                while IFS= read -r logline; do
+                    colored=$(echo "${logline}" | sed \
+                        -e "s/FATAL/${RED}FATAL${RESET}/g" \
+                        -e "s/ERROR/${RED}ERROR${RESET}/g" \
+                        -e "s/PANIC/${RED}PANIC${RESET}/g" \
+                        -e "s/replication/${YELLOW}replication${RESET}/g" \
+                        -e "s/streaming/${YELLOW}streaming${RESET}/g" \
+                        -e "s/standby/${YELLOW}standby${RESET}/g" \
+                        -e "s/wal/${YELLOW}wal${RESET}/g" \
+                        -e "s/lag/${YELLOW}lag${RESET}/g" \
+                        -e "s/could not connect/${RED}could not connect${RESET}/g" \
+                        -e "s/no space left on device/${RED}no space left on device${RESET}/g")
+                    echo -e "  ${colored}"
+                done <<< "${REPL_HITS}"
+            else
+                ok "Sem eventos críticos em ${LOG_FILE}."
+            fi
+        else
+            warn "Arquivo não encontrado: ${LOG_FILE}"
+        fi
+    done
+
+    if [ "${REPL_FILES_CHECKED}" -eq 0 ]; then
+        fail "Nenhum arquivo de log encontrado em ${REPL_LOG_DIR} para o período de ${DAYS} dia(s)."
+    else
+        info "Total de arquivos verificados: ${REPL_FILES_CHECKED}"
+    fi
+
+    if [ "${REPL_LINES_FOUND}" -eq 0 ]; then
+        echo ""
+        ok "Nenhuma entrada crítica de replicação encontrada nos ${DAYS} dia(s) verificados."
+    fi
+fi
+
+# =============================================================================
+# SUMÁRIO FINAL
+# =============================================================================
+header "SUMÁRIO DO DIAGNÓSTICO"
+echo ""
+echo -e "  ${BOLD}Host       :${RESET} $(hostname -f 2>/dev/null || hostname)"
+echo -e "  ${BOLD}Data/Hora  :${RESET} $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo -e "  ${BOLD}Kernel     :${RESET} $(uname -r)"
+echo -e "  ${BOLD}Período    :${RESET} Últimos ${DAYS} dia(s)"
+echo ""
+
+if [ -n "${PG_PID}" ]; then
+    ok  "PostgreSQL processo   : ATIVO (PID ${PG_PID})"
+else
+    fail "PostgreSQL processo   : PARADO ou não encontrado"
+fi
+
+if [ "${LISTENING}" -eq 1 ]; then
+    ok  "Porta 5432            : OUVINDO"
+else
+    fail "Porta 5432            : SEM LISTENER"
+fi
+
+info   "Conexões ativas       : ${CONN_COUNT}"
+
+if [ "${DISK_ALERT}" -eq 1 ]; then
+    fail "Disco                 : PARTIÇÃO(ÕES) ACIMA DE 80%"
+else
+    ok  "Disco                 : Partições dentro do limite"
+fi
+
+if [ "${LOG_LINES_FOUND}" -eq 1 ]; then
+    fail "Logs PostgreSQL       : ENTRADAS CRÍTICAS — revisar seção 4"
+else
+    ok  "Logs PostgreSQL       : Nenhuma entrada crítica detectada"
+fi
+
+if [ "${REPL_LINES_FOUND}" -eq 1 ]; then
+    fail "Logs Replicação       : ENTRADAS CRÍTICAS — revisar seção 5"
+else
+    ok  "Logs Replicação       : Nenhuma entrada crítica detectada"
+fi
+
+echo ""
+echo -e "${BOLD}${CYAN}${DIVIDER}${RESET}"
+echo -e "${BOLD}${CYAN}  Diagnóstico concluído. Nenhuma alteração foi feita.${RESET}"
+echo -e "${BOLD}${CYAN}${DIVIDER}${RESET}"
+echo ""
